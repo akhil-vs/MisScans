@@ -4,6 +4,10 @@ Floating "SCAN" button (always on top of all windows)
 A tiny native widget that floats above every window on your desktop.
 Click it to scan the target app and pop up a QR code with matched words.
 
+"+ QR" adds custom QR panels as their own always-on-top windows
+(title + payload text). They start stacked on the right and can be
+dragged independently. Saved to saved_qrs.json next to this script.
+
 Runs ON WINDOWS, on the same PC as the target app.
 
 INSTALL:
@@ -13,12 +17,15 @@ INSTALL:
 RUN:
     python floating_scan_button.py
 
-Drag: right-click and drag the button to reposition it.
+Drag: right-click and drag the button (or a QR panel) to reposition it.
 Click (left): triggers a scan and shows the QR popup.
 """
 
+import json
 import re
 import tkinter as tk
+import uuid
+from pathlib import Path
 from tkinter import messagebox
 
 import qrcode
@@ -34,6 +41,13 @@ APP_WINDOW_TITLE_REGEX = r".*ShipBob BackOffice App.*"
 TARGET_TAB_NAME = None          # e.g. "Orders", or None if no tab switch needed
 KEYWORDS = None  # exact words to look for
 EXTRACT_REGEX = r"Tracking:\s*([A-Z0-9]+)"            # or a regex pattern instead of KEYWORDS
+
+SAVED_QRS_PATH = Path(__file__).resolve().parent / "saved_qrs.json"
+QR_PANEL_WIDTH = 220
+QR_PANEL_HEIGHT = 330
+QR_PANEL_QR_SIZE = 180
+QR_PANEL_MARGIN = 16
+QR_PANEL_STACK_STEP = 48
 
 # ============================================================
 # Scanning logic (identical to app.py)
@@ -98,6 +112,263 @@ def show_qr_popup(root, pil_image, matches_text):
 
 
 # ============================================================
+# Custom floating QR panels
+# ============================================================
+
+def prompt_qr_fields(parent, title="", text=""):
+    """Modal dialog for title + payload. Returns (title, text) or None."""
+    result = {"value": None}
+
+    dialog = tk.Toplevel(parent)
+    dialog.title("QR details")
+    dialog.attributes("-topmost", True)
+    dialog.transient(parent)
+    dialog.resizable(False, False)
+
+    frame = tk.Frame(dialog, padx=12, pady=12)
+    frame.pack(fill="both", expand=True)
+
+    tk.Label(frame, text="Title").grid(row=0, column=0, sticky="w")
+    title_var = tk.StringVar(value=title)
+    title_entry = tk.Entry(frame, textvariable=title_var, width=36)
+    title_entry.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+
+    tk.Label(frame, text="Text (encoded in the QR)").grid(row=2, column=0, sticky="w")
+    text_box = tk.Text(frame, width=36, height=4, wrap="word")
+    text_box.insert("1.0", text)
+    text_box.grid(row=3, column=0, sticky="ew", pady=(0, 10))
+
+    buttons = tk.Frame(frame)
+    buttons.grid(row=4, column=0, sticky="e")
+
+    def on_ok():
+        payload = text_box.get("1.0", "end-1c").strip()
+        if not payload:
+            messagebox.showwarning("QR details", "Text is required — it becomes the QR code.", parent=dialog)
+            return
+        heading = title_var.get().strip() or "QR"
+        result["value"] = (heading, payload)
+        dialog.destroy()
+
+    def on_cancel():
+        dialog.destroy()
+
+    tk.Button(buttons, text="Cancel", command=on_cancel, width=8).pack(side="right")
+    tk.Button(buttons, text="Save", command=on_ok, width=8).pack(side="right", padx=(0, 6))
+
+    dialog.protocol("WM_DELETE_WINDOW", on_cancel)
+    dialog.grab_set()
+    title_entry.focus_set()
+    dialog.wait_window()
+    return result["value"]
+
+
+def _bind_right_drag(widget, on_start, on_move, on_end=None):
+    widget.bind("<ButtonPress-3>", on_start)
+    widget.bind("<B3-Motion>", on_move)
+    if on_end is not None:
+        widget.bind("<ButtonRelease-3>", on_end)
+    for child in widget.winfo_children():
+        _bind_right_drag(child, on_start, on_move, on_end)
+
+
+class QrPanel:
+    def __init__(self, root, record, manager):
+        self.record = record
+        self.manager = manager
+        self.tkimg = None
+
+        self.win = tk.Toplevel(root)
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.geometry(
+            f"{QR_PANEL_WIDTH}x{QR_PANEL_HEIGHT}+{int(record['x'])}+{int(record['y'])}"
+        )
+
+        outer = tk.Frame(self.win, bg="#c5c5c5", bd=1, relief="raised")
+        outer.pack(fill="both", expand=True)
+
+        body = tk.Frame(outer, bg="#f4f4f4")
+        body.pack(fill="both", expand=True, padx=1, pady=1)
+
+        self.title_label = tk.Label(
+            body,
+            text="",
+            font=("Segoe UI", 10, "bold"),
+            bg="#2d6cdf",
+            fg="white",
+            anchor="w",
+            padx=8,
+            pady=4,
+        )
+        self.title_label.pack(fill="x")
+
+        self.img_label = tk.Label(body, bg="#f4f4f4")
+        self.img_label.pack(padx=10, pady=(10, 6))
+
+        self.text_label = tk.Label(
+            body,
+            text="",
+            wraplength=QR_PANEL_QR_SIZE,
+            justify="center",
+            bg="#f4f4f4",
+            font=("Segoe UI", 9),
+        )
+        self.text_label.pack(padx=10, pady=(0, 8))
+
+        actions = tk.Frame(body, bg="#f4f4f4")
+        actions.pack(pady=(0, 10))
+        tk.Button(actions, text="Edit", width=8, command=self._on_edit).pack(side="left", padx=4)
+        tk.Button(actions, text="Remove", width=8, command=self._on_remove).pack(side="left", padx=4)
+
+        self._refresh_content()
+        self._bind_drag()
+
+    def _refresh_content(self):
+        self.title_label.config(text=self.record["title"])
+        self.text_label.config(text=self.record["text"])
+        pil_image = make_qr_image(self.record["text"])
+        display_image = pil_image.convert("RGB").resize((QR_PANEL_QR_SIZE, QR_PANEL_QR_SIZE))
+        self.tkimg = ImageTk.PhotoImage(display_image)
+        self.img_label.config(image=self.tkimg)
+
+    def _bind_drag(self):
+        def start_move(event):
+            self._drag_x = event.x_root - self.win.winfo_x()
+            self._drag_y = event.y_root - self.win.winfo_y()
+
+        def do_move(event):
+            x = event.x_root - self._drag_x
+            y = event.y_root - self._drag_y
+            self.win.geometry(f"+{x}+{y}")
+
+        def end_move(_event):
+            self.record["x"] = self.win.winfo_x()
+            self.record["y"] = self.win.winfo_y()
+            self.manager.save()
+
+        _bind_right_drag(self.win, start_move, do_move, end_move)
+
+    def _on_edit(self):
+        fields = prompt_qr_fields(self.win, self.record["title"], self.record["text"])
+        if not fields:
+            return
+        title, text = fields
+        self.record["title"] = title
+        self.record["text"] = text
+        self._refresh_content()
+        self.manager.save()
+
+    def _on_remove(self):
+        self.manager.remove(self.record["id"])
+
+    def destroy(self):
+        self.win.destroy()
+
+
+class QrPanelManager:
+    def __init__(self, root):
+        self.root = root
+        self.panels = {}
+
+    def add_from_dialog(self):
+        fields = prompt_qr_fields(self.root)
+        if not fields:
+            return
+        title, text = fields
+        x, y = self.next_slot()
+        record = {
+            "id": uuid.uuid4().hex,
+            "title": title,
+            "text": text,
+            "x": x,
+            "y": y,
+        }
+        self._spawn(record)
+        self.save()
+
+    def remove(self, panel_id):
+        panel = self.panels.pop(panel_id, None)
+        if panel is None:
+            return
+        panel.destroy()
+        self.save()
+
+    def next_slot(self):
+        screen_w = self.root.winfo_screenwidth()
+        screen_h = self.root.winfo_screenheight()
+        x = screen_w - QR_PANEL_WIDTH - QR_PANEL_MARGIN
+        y = QR_PANEL_MARGIN
+
+        occupied = [(int(p.record["x"]), int(p.record["y"])) for p in self.panels.values()]
+
+        def taken(cx, cy):
+            return any(abs(cx - ox) < 30 and abs(cy - oy) < 30 for ox, oy in occupied)
+
+        for _ in range(200):
+            if not taken(x, y) and y + QR_PANEL_HEIGHT <= screen_h - QR_PANEL_MARGIN:
+                return x, y
+            y += QR_PANEL_STACK_STEP
+            if y + QR_PANEL_HEIGHT > screen_h - QR_PANEL_MARGIN:
+                y = QR_PANEL_MARGIN
+                x -= QR_PANEL_WIDTH + QR_PANEL_MARGIN
+                if x < QR_PANEL_MARGIN:
+                    x = QR_PANEL_MARGIN
+        return x, y
+
+    def _spawn(self, record):
+        self.panels[record["id"]] = QrPanel(self.root, record, self)
+
+    def save(self):
+        data = [
+            {
+                "id": panel.record["id"],
+                "title": panel.record["title"],
+                "text": panel.record["text"],
+                "x": int(panel.record["x"]),
+                "y": int(panel.record["y"]),
+            }
+            for panel in self.panels.values()
+        ]
+        try:
+            SAVED_QRS_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        except OSError as exc:
+            messagebox.showerror("Save Error", f"Could not save QR panels:\n{exc}")
+
+    def restore(self):
+        if not SAVED_QRS_PATH.exists():
+            return
+        try:
+            raw = json.loads(SAVED_QRS_PATH.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(raw, list):
+            return
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "QR")
+            text = str(item.get("text") or "").strip()
+            if not text:
+                continue
+            try:
+                x = int(item["x"])
+                y = int(item["y"])
+            except (KeyError, TypeError, ValueError):
+                x, y = self.next_slot()
+            record = {
+                "id": str(item.get("id") or uuid.uuid4().hex),
+                "title": title,
+                "text": text,
+                "x": x,
+                "y": y,
+            }
+            if record["id"] in self.panels:
+                record["id"] = uuid.uuid4().hex
+            self._spawn(record)
+
+
+# ============================================================
 # Floating button
 # ============================================================
 
@@ -118,10 +389,15 @@ def main():
     root = tk.Tk()
     root.overrideredirect(True)       # no title bar / borders
     root.attributes("-topmost", True) # stay above every window
-    root.geometry("100x50+50+50")     # small, near top-left corner initially
+    root.geometry("180x50+50+50")     # SCAN + QR, near top-left initially
+
+    manager = QrPanelManager(root)
+
+    bar = tk.Frame(root)
+    bar.pack(fill="both", expand=True)
 
     btn = tk.Button(
-        root,
+        bar,
         text="SCAN",
         font=("Segoe UI", 12, "bold"),
         bg="#2d6cdf",
@@ -129,20 +405,33 @@ def main():
         relief="raised",
         command=lambda: on_scan_click(root),
     )
-    btn.pack(fill="both", expand=True)
+    btn.pack(side="left", fill="both", expand=True)
 
-    # Reposition by right-click-dragging (left click is reserved for scanning)
+    add_btn = tk.Button(
+        bar,
+        text="+ QR",
+        font=("Segoe UI", 12, "bold"),
+        bg="#1a7f4c",
+        fg="white",
+        relief="raised",
+        command=manager.add_from_dialog,
+    )
+    add_btn.pack(side="left", fill="both", expand=True)
+
+    # Reposition by right-click-dragging (left click is reserved for scanning / add)
     def start_move(event):
-        root._drag_x = event.x
-        root._drag_y = event.y
+        root._drag_x = event.x_root - root.winfo_x()
+        root._drag_y = event.y_root - root.winfo_y()
 
     def do_move(event):
-        x = root.winfo_pointerx() - root._drag_x
-        y = root.winfo_pointery() - root._drag_y
+        x = event.x_root - root._drag_x
+        y = event.y_root - root._drag_y
         root.geometry(f"+{x}+{y}")
 
-    btn.bind("<ButtonPress-3>", start_move)
-    btn.bind("<B3-Motion>", do_move)
+    _bind_right_drag(root, start_move, do_move)
+
+    root.update_idletasks()
+    manager.restore()
 
     root.mainloop()
 
