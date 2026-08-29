@@ -77,6 +77,9 @@ def make_qr_image(payload: str):
 # QR popup window
 # ============================================================
 
+QR_POPUP_AUTO_CLOSE_SECONDS = 5
+
+
 def show_qr_popup(root, pil_image, matches_text):
     popup = tk.Toplevel(root)
     popup.title("Scan Result")
@@ -94,7 +97,31 @@ def show_qr_popup(root, pil_image, matches_text):
     label_text = tk.Label(popup, text=matches_text, wraplength=260, justify="center")
     label_text.pack(pady=(0, 10))
 
-    tk.Button(popup, text="Close", command=popup.destroy).pack(pady=(0, 10))
+    seconds_left = QR_POPUP_AUTO_CLOSE_SECONDS
+    countdown_label = tk.Label(
+        popup,
+        text=f"Closing in {seconds_left} seconds...",
+        fg="gray",
+    )
+    countdown_label.pack(pady=(0, 6))
+
+    def close_popup():
+        if popup.winfo_exists():
+            popup.destroy()
+
+    def tick():
+        nonlocal seconds_left
+        if not popup.winfo_exists():
+            return
+        seconds_left -= 1
+        if seconds_left <= 0:
+            close_popup()
+            return
+        countdown_label.config(text=f"Closing in {seconds_left} seconds...")
+        popup.after(1000, tick)
+
+    tk.Button(popup, text="Close", command=close_popup).pack(pady=(0, 10))
+    popup.after(1000, tick)
 
 
 # ============================================================
