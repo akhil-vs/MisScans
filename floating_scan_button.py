@@ -6,7 +6,7 @@ Click it to scan the target app and pop up a QR code with matched words.
 
 "+ QR" adds custom QR panels as their own always-on-top windows
 (title + payload text). They start stacked on the right and can be
-dragged independently. Saved to saved_qrs.json next to this script.
+click-dragged independently. Saved to saved_qrs.json next to this script.
 
 Runs ON WINDOWS, on the same PC as the target app.
 
@@ -17,8 +17,12 @@ INSTALL:
 RUN:
     python floating_scan_button.py
 
-Drag: right-click and drag the button (or a QR panel) to reposition it.
-Click (left): triggers a scan and shows the QR popup (auto-closes after 5 seconds).
+Drag SCAN / + QR: right-click and drag the toolbar to reposition it.
+Drag any QR box: left-click (or right-click) and drag.
+Click SCAN: triggers a scan and shows the tracking QR popup.
+The popup auto-closes after a custom countdown (default 3 seconds);
+change the seconds on the toolbar or on the popup. The value is kept
+until you change it again or the application exits.
 """
 
 import json
@@ -31,8 +35,14 @@ from tkinter import messagebox
 import qrcode
 from PIL import ImageTk
 
-from pywinauto import Application
-from pywinauto.findwindows import ElementNotFoundError
+try:
+    from pywinauto import Application
+    from pywinauto.findwindows import ElementNotFoundError
+except ImportError:  # pywinauto is Windows-only
+    Application = None
+
+    class ElementNotFoundError(Exception):
+        """Raised when the target app window cannot be found."""
 
 # ============================================================
 # CONFIG -- same settings as app.py, edit for your app
@@ -48,13 +58,57 @@ QR_PANEL_HEIGHT = 330
 QR_PANEL_QR_SIZE = 180
 QR_PANEL_MARGIN = 16
 QR_PANEL_STACK_STEP = 48
-QR_POPUP_AUTO_CLOSE_SECONDS = 5
+DEFAULT_QR_POPUP_AUTO_CLOSE_SECONDS = 3
+MIN_QR_POPUP_AUTO_CLOSE_SECONDS = 1
+MAX_QR_POPUP_AUTO_CLOSE_SECONDS = 600
+
+# Session-only: user-chosen auto-close delay for the tracking QR popup.
+_qr_popup_auto_close_seconds = DEFAULT_QR_POPUP_AUTO_CLOSE_SECONDS
+
+_INTERACTIVE_WIDGET_CLASSES = {
+    "Button",
+    "TButton",
+    "Entry",
+    "TEntry",
+    "Spinbox",
+    "TSpinbox",
+    "Text",
+}
+
+
+def get_qr_popup_auto_close_seconds():
+    return _qr_popup_auto_close_seconds
+
+
+def set_qr_popup_auto_close_seconds(seconds):
+    """Clamp and store the tracking-QR auto-close delay for this session."""
+    global _qr_popup_auto_close_seconds
+    try:
+        value = int(str(seconds).strip())
+    except (TypeError, ValueError):
+        return _qr_popup_auto_close_seconds
+    value = max(MIN_QR_POPUP_AUTO_CLOSE_SECONDS, min(MAX_QR_POPUP_AUTO_CLOSE_SECONDS, value))
+    _qr_popup_auto_close_seconds = value
+    return value
+
+
+def commit_auto_close_var(var):
+    """Read a StringVar, persist the session delay, and keep the var in sync."""
+    value = set_qr_popup_auto_close_seconds(var.get())
+    shown = str(value)
+    if var.get() != shown:
+        var.set(shown)
+    return value
+
 
 # ============================================================
 # Scanning logic (identical to app.py)
 # ============================================================
 
 def read_app_text() -> str:
+    if Application is None:
+        raise RuntimeError("Scanning requires pywinauto, which is available on Windows.")
+
     app = Application(backend="uia").connect(title_re=APP_WINDOW_TITLE_REGEX)
     win = app.window(title_re=APP_WINDOW_TITLE_REGEX)
     win.set_focus()
@@ -92,28 +146,92 @@ def make_qr_image(payload: str):
 # QR popup window
 # ============================================================
 
+def _make_qr_auto_close_spinbox(parent, var, font=None, width=4):
+    """Spinbox that writes the session auto-close delay when the user changes it."""
+    kwargs = {
+        "from_": MIN_QR_POPUP_AUTO_CLOSE_SECONDS,
+        "to": MAX_QR_POPUP_AUTO_CLOSE_SECONDS,
+        "width": width,
+        "textvariable": var,
+        "justify": "center",
+        "command": lambda: commit_auto_close_var(var),
+    }
+    if font is not None:
+        kwargs["font"] = font
+    spin = tk.Spinbox(parent, **kwargs)
+
+    def on_commit(_event=None):
+        commit_auto_close_var(var)
+
+    spin.bind("<FocusOut>", on_commit)
+    spin.bind("<Return>", on_commit)
+    return spin
+
+
 def show_qr_popup(root, pil_image, matches_text):
     popup = tk.Toplevel(root)
-    popup.title("Scan Result")
+    popup.overrideredirect(True)
     popup.attributes("-topmost", True)
+
+    auto_close_var = getattr(root, "auto_close_var", None)
+    if auto_close_var is None:
+        auto_close_var = tk.StringVar(value=str(get_qr_popup_auto_close_seconds()))
+        root.auto_close_var = auto_close_var
+    else:
+        auto_close_var.set(str(get_qr_popup_auto_close_seconds()))
+
+    outer = tk.Frame(popup, bg="#c5c5c5", bd=1, relief="raised")
+    outer.pack(fill="both", expand=True)
+
+    body = tk.Frame(outer, bg="#f4f4f4")
+    body.pack(fill="both", expand=True, padx=1, pady=1)
+
+    title_label = tk.Label(
+        body,
+        text="Scan Result",
+        font=("Segoe UI", 10, "bold"),
+        bg="#2d6cdf",
+        fg="white",
+        anchor="w",
+        padx=8,
+        pady=4,
+        cursor="fleur",
+    )
+    title_label.pack(fill="x")
 
     # Convert from the QR library's 1-bit image mode to RGB -- some Tk
     # builds (notably macOS's deprecated system Tk) render 1-bit images
     # as blank, so this avoids that.
     display_image = pil_image.convert("RGB").resize((260, 260))
     tkimg = ImageTk.PhotoImage(display_image)
-    label_img = tk.Label(popup, image=tkimg)
+    label_img = tk.Label(body, image=tkimg, bg="#f4f4f4", cursor="fleur")
     label_img.image = tkimg  # keep a reference so it isn't garbage collected
     label_img.pack(padx=10, pady=10)
 
-    label_text = tk.Label(popup, text=matches_text, wraplength=260, justify="center")
-    label_text.pack(pady=(0, 10))
+    label_text = tk.Label(
+        body,
+        text=matches_text,
+        wraplength=260,
+        justify="center",
+        bg="#f4f4f4",
+        cursor="fleur",
+    )
+    label_text.pack(pady=(0, 8))
 
-    seconds_left = QR_POPUP_AUTO_CLOSE_SECONDS
+    duration_row = tk.Frame(body, bg="#f4f4f4")
+    duration_row.pack(pady=(0, 4))
+    tk.Label(duration_row, text="Auto-close", bg="#f4f4f4").pack(side="left")
+    spin = _make_qr_auto_close_spinbox(duration_row, auto_close_var)
+    spin.pack(side="left", padx=4)
+    tk.Label(duration_row, text="seconds", bg="#f4f4f4").pack(side="left")
+
+    seconds_left = [get_qr_popup_auto_close_seconds()]
+    countdown_paused = [False]
     countdown_label = tk.Label(
-        popup,
-        text=f"Closing in {seconds_left} seconds...",
+        body,
+        text=f"Closing in {seconds_left[0]} seconds...",
         fg="gray",
+        bg="#f4f4f4",
     )
     countdown_label.pack(pady=(0, 6))
 
@@ -121,18 +239,65 @@ def show_qr_popup(root, pil_image, matches_text):
         if popup.winfo_exists():
             popup.destroy()
 
+    def render_countdown():
+        n = seconds_left[0]
+        unit = "second" if n == 1 else "seconds"
+        countdown_label.config(text=f"Closing in {n} {unit}...")
+
     def tick():
-        nonlocal seconds_left
         if not popup.winfo_exists():
             return
-        seconds_left -= 1
-        if seconds_left <= 0:
+        if countdown_paused[0]:
+            popup.after(1000, tick)
+            return
+        seconds_left[0] -= 1
+        if seconds_left[0] <= 0:
             close_popup()
             return
-        countdown_label.config(text=f"Closing in {seconds_left} seconds...")
+        render_countdown()
         popup.after(1000, tick)
 
-    tk.Button(popup, text="Close", command=close_popup).pack(pady=(0, 10))
+    def pause_countdown(_event=None):
+        countdown_paused[0] = True
+
+    def resume_and_apply(_event=None):
+        commit_auto_close_var(auto_close_var)
+        seconds_left[0] = get_qr_popup_auto_close_seconds()
+        render_countdown()
+        countdown_paused[0] = False
+
+    spin.bind("<FocusIn>", pause_countdown)
+    spin.bind("<FocusOut>", resume_and_apply)
+    spin.bind("<Return>", resume_and_apply)
+
+    def on_duration_command():
+        commit_auto_close_var(auto_close_var)
+        seconds_left[0] = get_qr_popup_auto_close_seconds()
+        render_countdown()
+
+    spin.config(command=on_duration_command)
+
+    tk.Button(body, text="Close", command=close_popup).pack(pady=(0, 10))
+
+    def start_move(event):
+        popup._drag_start_x = event.x_root
+        popup._drag_start_y = event.y_root
+        popup._win_start_x = popup.winfo_x()
+        popup._win_start_y = popup.winfo_y()
+        popup.lift()
+
+    def do_move(event):
+        x = popup._win_start_x + (event.x_root - popup._drag_start_x)
+        y = popup._win_start_y + (event.y_root - popup._drag_start_y)
+        popup.geometry(f"+{x}+{y}")
+
+    _bind_window_drag(popup, start_move, do_move)
+
+    popup.update_idletasks()
+    # Sit beside the SCAN toolbar so the tracking QR is on the left of the screen.
+    px = root.winfo_x() + root.winfo_width() + 12
+    py = root.winfo_y()
+    popup.geometry(f"+{px}+{py}")
     popup.after(1000, tick)
 
 
@@ -188,6 +353,10 @@ def prompt_qr_fields(parent, title="", text=""):
     return result["value"]
 
 
+def _is_interactive_widget(widget):
+    return widget.winfo_class() in _INTERACTIVE_WIDGET_CLASSES
+
+
 def _bind_right_drag(widget, on_start, on_move, on_end=None):
     widget.bind("<ButtonPress-3>", on_start)
     widget.bind("<B3-Motion>", on_move)
@@ -195,6 +364,21 @@ def _bind_right_drag(widget, on_start, on_move, on_end=None):
         widget.bind("<ButtonRelease-3>", on_end)
     for child in widget.winfo_children():
         _bind_right_drag(child, on_start, on_move, on_end)
+
+
+def _bind_window_drag(widget, on_start, on_move, on_end=None):
+    """Left-click drag on chrome; right-click drag everywhere, including buttons."""
+    if not _is_interactive_widget(widget):
+        widget.bind("<ButtonPress-1>", on_start)
+        widget.bind("<B1-Motion>", on_move)
+        if on_end is not None:
+            widget.bind("<ButtonRelease-1>", on_end)
+    widget.bind("<ButtonPress-3>", on_start)
+    widget.bind("<B3-Motion>", on_move)
+    if on_end is not None:
+        widget.bind("<ButtonRelease-3>", on_end)
+    for child in widget.winfo_children():
+        _bind_window_drag(child, on_start, on_move, on_end)
 
 
 class QrPanel:
@@ -246,6 +430,9 @@ class QrPanel:
         tk.Button(actions, text="Edit", width=8, command=self._on_edit).pack(side="left", padx=4)
         tk.Button(actions, text="Remove", width=8, command=self._on_remove).pack(side="left", padx=4)
 
+        self.title_label.config(cursor="fleur")
+        self.img_label.config(cursor="fleur")
+        self.text_label.config(cursor="fleur")
         self._refresh_content()
         self._bind_drag()
 
@@ -259,12 +446,15 @@ class QrPanel:
 
     def _bind_drag(self):
         def start_move(event):
-            self._drag_x = event.x_root - self.win.winfo_x()
-            self._drag_y = event.y_root - self.win.winfo_y()
+            self._drag_start_x = event.x_root
+            self._drag_start_y = event.y_root
+            self._win_start_x = self.win.winfo_x()
+            self._win_start_y = self.win.winfo_y()
+            self.win.lift()
 
         def do_move(event):
-            x = event.x_root - self._drag_x
-            y = event.y_root - self._drag_y
+            x = self._win_start_x + (event.x_root - self._drag_start_x)
+            y = self._win_start_y + (event.y_root - self._drag_start_y)
             self.win.geometry(f"+{x}+{y}")
 
         def end_move(_event):
@@ -272,7 +462,7 @@ class QrPanel:
             self.record["y"] = self.win.winfo_y()
             self.manager.save()
 
-        _bind_right_drag(self.win, start_move, do_move, end_move)
+        _bind_window_drag(self.win, start_move, do_move, end_move)
 
     def _on_edit(self):
         fields = prompt_qr_fields(self.win, self.record["title"], self.record["text"])
@@ -414,11 +604,17 @@ def main():
     root = tk.Tk()
     root.overrideredirect(True)       # no title bar / borders
     root.attributes("-topmost", True) # stay above every window
-    root.geometry("180x50+50+50")     # SCAN + QR, near top-left initially
+    root.geometry("210x78+50+50")     # SCAN + QR + auto-close, near top-left
+
+    auto_close_var = tk.StringVar(value=str(get_qr_popup_auto_close_seconds()))
+    root.auto_close_var = auto_close_var
 
     manager = QrPanelManager(root)
 
-    bar = tk.Frame(root)
+    chrome = tk.Frame(root)
+    chrome.pack(fill="both", expand=True)
+
+    bar = tk.Frame(chrome)
     bar.pack(fill="both", expand=True)
 
     btn = tk.Button(
@@ -443,14 +639,35 @@ def main():
     )
     add_btn.pack(side="left", fill="both", expand=True)
 
-    # Reposition by right-click-dragging (left click is reserved for scanning / add)
+    settings = tk.Frame(chrome, bg="#ececec")
+    settings.pack(fill="x")
+    tk.Label(
+        settings,
+        text="Close",
+        font=("Segoe UI", 8),
+        bg="#ececec",
+    ).pack(side="left", padx=(6, 2), pady=3)
+    close_spin = _make_qr_auto_close_spinbox(
+        settings, auto_close_var, font=("Segoe UI", 8), width=4
+    )
+    close_spin.pack(side="left", pady=3)
+    tk.Label(
+        settings,
+        text="sec",
+        font=("Segoe UI", 8),
+        bg="#ececec",
+    ).pack(side="left", padx=(2, 6), pady=3)
+
+    # Reposition by right-click-dragging (left click is reserved for scanning / add / seconds)
     def start_move(event):
-        root._drag_x = event.x_root - root.winfo_x()
-        root._drag_y = event.y_root - root.winfo_y()
+        root._drag_start_x = event.x_root
+        root._drag_start_y = event.y_root
+        root._win_start_x = root.winfo_x()
+        root._win_start_y = root.winfo_y()
 
     def do_move(event):
-        x = event.x_root - root._drag_x
-        y = event.y_root - root._drag_y
+        x = root._win_start_x + (event.x_root - root._drag_start_x)
+        y = root._win_start_y + (event.y_root - root._drag_start_y)
         root.geometry(f"+{x}+{y}")
 
     _bind_right_drag(root, start_move, do_move)
