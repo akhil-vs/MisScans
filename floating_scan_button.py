@@ -161,18 +161,26 @@ def prompt_auto_close_seconds(parent):
 
     tk.Label(
         frame,
-        text="Seconds before the tracking QR closes:",
+        text=f"Currently {get_qr_popup_auto_close_seconds()} seconds.",
     ).grid(row=0, column=0, sticky="w")
+    tk.Label(
+        frame,
+        text="New duration (seconds):",
+    ).grid(row=1, column=0, sticky="w", pady=(8, 0))
 
-    seconds_var = tk.StringVar(value=str(get_qr_popup_auto_close_seconds()))
+    seconds_var = tk.StringVar(value="")
     entry = tk.Entry(frame, textvariable=seconds_var, width=8, justify="center")
-    entry.grid(row=1, column=0, sticky="ew", pady=(4, 10))
+    entry.grid(row=2, column=0, sticky="ew", pady=(4, 10))
 
     buttons = tk.Frame(frame)
-    buttons.grid(row=2, column=0, sticky="e")
+    buttons.grid(row=3, column=0, sticky="e")
 
     def on_ok(_event=None):
         raw = str(seconds_var.get()).strip()
+        if raw == "":
+            result["value"] = get_qr_popup_auto_close_seconds()
+            dialog.destroy()
+            return
         try:
             int(raw)
         except ValueError:
@@ -243,7 +251,7 @@ def _make_seconds_stepper(parent, var, on_change=None, bg=None, font=None):
     minus = tk.Button(frame, text="-", command=lambda: apply_delta(-1), **btn_kwargs)
     minus.pack(side="left")
 
-    value_kwargs = {"textvariable": var, "width": 3, "takefocus": 0, "relief": "ridge", "command": edit_custom}
+    value_kwargs = {"textvariable": var, "width": 4, "takefocus": 0, "relief": "ridge", "command": edit_custom}
     if font is not None:
         value_kwargs["font"] = font
     value_btn = tk.Button(frame, **value_kwargs)
