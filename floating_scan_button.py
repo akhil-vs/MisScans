@@ -21,8 +21,8 @@ Drag SCAN / + QR: right-click and drag the toolbar to reposition it.
 Drag any QR box: left-click (or right-click) and drag.
 Click SCAN: triggers a scan and shows the tracking QR popup.
 The popup auto-closes after a custom countdown (default 3 seconds);
-change the seconds on the toolbar or on the popup. The value is kept
-until you change it again or the application exits.
+use - / + on the toolbar or popup, or click the number to type a value.
+The chosen delay is kept until you change it again or the application exits.
 """
 
 import json
@@ -146,26 +146,112 @@ def make_qr_image(payload: str):
 # QR popup window
 # ============================================================
 
-def _make_qr_auto_close_spinbox(parent, var, font=None, width=4):
-    """Spinbox that writes the session auto-close delay when the user changes it."""
-    kwargs = {
-        "from_": MIN_QR_POPUP_AUTO_CLOSE_SECONDS,
-        "to": MAX_QR_POPUP_AUTO_CLOSE_SECONDS,
-        "width": width,
-        "textvariable": var,
-        "justify": "center",
-        "command": lambda: commit_auto_close_var(var),
-    }
+def prompt_auto_close_seconds(parent):
+    """Dialog to type a custom auto-close delay. Returns the stored seconds, or None if cancelled."""
+    result = {"value": None}
+
+    dialog = tk.Toplevel(parent)
+    dialog.title("Auto-close")
+    dialog.attributes("-topmost", True)
+    dialog.transient(parent)
+    dialog.resizable(False, False)
+
+    frame = tk.Frame(dialog, padx=12, pady=12)
+    frame.pack(fill="both", expand=True)
+
+    tk.Label(
+        frame,
+        text="Seconds before the tracking QR closes:",
+    ).grid(row=0, column=0, sticky="w")
+
+    seconds_var = tk.StringVar(value=str(get_qr_popup_auto_close_seconds()))
+    entry = tk.Entry(frame, textvariable=seconds_var, width=8, justify="center")
+    entry.grid(row=1, column=0, sticky="ew", pady=(4, 10))
+
+    buttons = tk.Frame(frame)
+    buttons.grid(row=2, column=0, sticky="e")
+
+    def on_ok(_event=None):
+        raw = str(seconds_var.get()).strip()
+        try:
+            int(raw)
+        except ValueError:
+            messagebox.showwarning(
+                "Auto-close",
+                "Enter a whole number of seconds.",
+                parent=dialog,
+            )
+            entry.focus_set()
+            entry.selection_range(0, "end")
+            return
+        result["value"] = set_qr_popup_auto_close_seconds(raw)
+        dialog.destroy()
+
+    def on_cancel(_event=None):
+        dialog.destroy()
+
+    tk.Button(buttons, text="Cancel", command=on_cancel, width=8).pack(side="right")
+    tk.Button(buttons, text="OK", command=on_ok, width=8).pack(side="right", padx=(0, 6))
+
+    dialog.protocol("WM_DELETE_WINDOW", on_cancel)
+    dialog.bind("<Return>", on_ok)
+    dialog.bind("<Escape>", on_cancel)
+    dialog.grab_set()
+    entry.focus_set()
+    entry.selection_range(0, "end")
+    dialog.wait_window()
+    return result["value"]
+
+
+def _make_seconds_stepper(parent, var, on_change=None, bg=None, font=None):
+    """+/- stepper that works with mouse clicks on borderless always-on-top windows.
+
+    Clicking the number opens a dialog so a custom delay can be typed.
+    """
+    frame = tk.Frame(parent, bg=bg)
+
+    def sync_var():
+        shown = str(get_qr_popup_auto_close_seconds())
+        if var.get() != shown:
+            var.set(shown)
+
+    def notify():
+        if on_change is not None:
+            on_change()
+
+    def apply_delta(delta):
+        try:
+            current = int(str(var.get()).strip())
+        except ValueError:
+            current = get_qr_popup_auto_close_seconds()
+        set_qr_popup_auto_close_seconds(current + delta)
+        sync_var()
+        notify()
+
+    def edit_custom():
+        host = parent.winfo_toplevel()
+        value = prompt_auto_close_seconds(host)
+        if value is None:
+            return
+        sync_var()
+        notify()
+
+    btn_kwargs = {"width": 2, "takefocus": 0, "relief": "raised"}
     if font is not None:
-        kwargs["font"] = font
-    spin = tk.Spinbox(parent, **kwargs)
+        btn_kwargs["font"] = font
 
-    def on_commit(_event=None):
-        commit_auto_close_var(var)
+    minus = tk.Button(frame, text="-", command=lambda: apply_delta(-1), **btn_kwargs)
+    minus.pack(side="left")
 
-    spin.bind("<FocusOut>", on_commit)
-    spin.bind("<Return>", on_commit)
-    return spin
+    value_kwargs = {"textvariable": var, "width": 3, "takefocus": 0, "relief": "ridge", "command": edit_custom}
+    if font is not None:
+        value_kwargs["font"] = font
+    value_btn = tk.Button(frame, **value_kwargs)
+    value_btn.pack(side="left", padx=2)
+
+    plus = tk.Button(frame, text="+", command=lambda: apply_delta(1), **btn_kwargs)
+    plus.pack(side="left")
+    return frame
 
 
 def show_qr_popup(root, pil_image, matches_text):
@@ -221,18 +307,25 @@ def show_qr_popup(root, pil_image, matches_text):
     duration_row = tk.Frame(body, bg="#f4f4f4")
     duration_row.pack(pady=(0, 4))
     tk.Label(duration_row, text="Auto-close", bg="#f4f4f4").pack(side="left")
-    spin = _make_qr_auto_close_spinbox(duration_row, auto_close_var)
-    spin.pack(side="left", padx=4)
-    tk.Label(duration_row, text="seconds", bg="#f4f4f4").pack(side="left")
+
+    def on_seconds_changed():
+        seconds_left[0] = get_qr_popup_auto_close_seconds()
+        render_countdown()
 
     seconds_left = [get_qr_popup_auto_close_seconds()]
-    countdown_paused = [False]
     countdown_label = tk.Label(
         body,
         text=f"Closing in {seconds_left[0]} seconds...",
         fg="gray",
         bg="#f4f4f4",
     )
+
+    stepper = _make_seconds_stepper(
+        duration_row, auto_close_var, on_change=on_seconds_changed, bg="#f4f4f4"
+    )
+    stepper.pack(side="left", padx=4)
+    tk.Label(duration_row, text="seconds", bg="#f4f4f4").pack(side="left")
+
     countdown_label.pack(pady=(0, 6))
 
     def close_popup():
@@ -247,35 +340,12 @@ def show_qr_popup(root, pil_image, matches_text):
     def tick():
         if not popup.winfo_exists():
             return
-        if countdown_paused[0]:
-            popup.after(1000, tick)
-            return
         seconds_left[0] -= 1
         if seconds_left[0] <= 0:
             close_popup()
             return
         render_countdown()
         popup.after(1000, tick)
-
-    def pause_countdown(_event=None):
-        countdown_paused[0] = True
-
-    def resume_and_apply(_event=None):
-        commit_auto_close_var(auto_close_var)
-        seconds_left[0] = get_qr_popup_auto_close_seconds()
-        render_countdown()
-        countdown_paused[0] = False
-
-    spin.bind("<FocusIn>", pause_countdown)
-    spin.bind("<FocusOut>", resume_and_apply)
-    spin.bind("<Return>", resume_and_apply)
-
-    def on_duration_command():
-        commit_auto_close_var(auto_close_var)
-        seconds_left[0] = get_qr_popup_auto_close_seconds()
-        render_countdown()
-
-    spin.config(command=on_duration_command)
 
     tk.Button(body, text="Close", command=close_popup).pack(pady=(0, 10))
 
@@ -604,7 +674,7 @@ def main():
     root = tk.Tk()
     root.overrideredirect(True)       # no title bar / borders
     root.attributes("-topmost", True) # stay above every window
-    root.geometry("210x78+50+50")     # SCAN + QR + auto-close, near top-left
+    root.geometry("240x78+50+50")     # SCAN + QR + auto-close, near top-left
 
     auto_close_var = tk.StringVar(value=str(get_qr_popup_auto_close_seconds()))
     root.auto_close_var = auto_close_var
@@ -647,10 +717,10 @@ def main():
         font=("Segoe UI", 8),
         bg="#ececec",
     ).pack(side="left", padx=(6, 2), pady=3)
-    close_spin = _make_qr_auto_close_spinbox(
-        settings, auto_close_var, font=("Segoe UI", 8), width=4
+    close_stepper = _make_seconds_stepper(
+        settings, auto_close_var, bg="#ececec", font=("Segoe UI", 8)
     )
-    close_spin.pack(side="left", pady=3)
+    close_stepper.pack(side="left", pady=3)
     tk.Label(
         settings,
         text="sec",
